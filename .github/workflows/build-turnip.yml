@@ -1,0 +1,487 @@
+name: Build Latest Mesa Turnip Driver
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Branch, tag, atau commit hash Mesa (contoh: main, 26.0, mesa-26.0.0)'
+        required: true
+        default: 'main'
+      build_tzst:
+        description: 'Ikut build .tzst Winlator (build glibc terpisah di runner arm64)'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  MESA_REPO: https://gitlab.freedesktop.org/mesa/mesa.git
+  MESA_DIR: mesa
+
+jobs:
+  # Kunci satu commit Mesa supaya .zip (Android) dan .tzst (glibc) selalu
+  # berasal dari source yang sama, walaupun `main` bergeser saat build berjalan.
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      mesa_commit: ${{ steps.resolve.outputs.mesa_commit }}
+    steps:
+      - name: Tentukan commit Mesa
+        id: resolve
+        env:
+          MESA_REF: ${{ github.event.inputs.mesa_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          refs=$(git ls-remote "$MESA_REPO" "refs/heads/${MESA_REF}" "refs/tags/${MESA_REF}" "refs/tags/${MESA_REF}^{}")
+          # Tag beranotasi: ambil commit yang ditunjuk (baris ^{}).
+          mesa_commit=$(awk '$2 ~ /\^\{\}$/ {print $1}' <<< "$refs")
+          [ -n "$mesa_commit" ] || mesa_commit=$(awk 'NR == 1 {print $1}' <<< "$refs")
+          if [ -z "$mesa_commit" ]; then
+            if [[ "$MESA_REF" =~ ^[0-9a-f]{40}$ ]]; then
+              mesa_commit="$MESA_REF"
+            else
+              echo "::error::Mesa ref '${MESA_REF}' tidak ditemukan. Pakai branch, tag, atau commit hash 40 karakter."
+              exit 1
+            fi
+          fi
+
+          echo "Mesa ${MESA_REF}: ${mesa_commit}"
+          echo "mesa_commit=${mesa_commit}" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Android (bionic) -> paket ZIP (Adreno Tools). Langkah build tidak diubah.
+  # ---------------------------------------------------------------------------
+  android:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    env:
+      NDK_VERSION: r29
+      ANDROID_API: 35
+      MESA_COMMIT: ${{ needs.prepare.outputs.mesa_commit }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependensi build Ubuntu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential ninja-build python3-pip python3-mako python3-yaml \
+            glslang-tools bison flex cmake pkg-config zip unzip zstd curl git ccache
+          sudo pip3 install --break-system-packages --upgrade meson
+          meson --version
+
+      - name: Download & ekstrak Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          curl -L -o /tmp/android-ndk.zip https://dl.google.com/android/repository/android-ndk-${{ env.NDK_VERSION }}-linux.zip
+          unzip -q /tmp/android-ndk.zip -d /opt/
+          rm -f /tmp/android-ndk.zip
+          echo "NDK_ROOT=/opt/android-ndk-${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+
+      - name: Ambil source Mesa (commit terkunci)
+        run: |
+          git init -q "$MESA_DIR"
+          git -C "$MESA_DIR" remote add origin "$MESA_REPO"
+          git -C "$MESA_DIR" fetch -q --depth=1 origin "$MESA_COMMIT"
+          git -C "$MESA_DIR" -c advice.detachedHead=false checkout -q FETCH_HEAD
+
+      - name: Patch Checker & Terapkan Patch (.patch & .py)
+        run: |
+          cd ${{ env.MESA_DIR }}
+          git config user.email "builder@github.com"
+          git config user.name "Turnip Builder"
+
+          APPLIED_LOG="../applied_patches.txt"
+          SKIPPED_LOG="../skipped_patches.txt"
+          : > "$APPLIED_LOG"
+          : > "$SKIPPED_LOG"
+
+          if [ -d "../patches" ]; then
+            for patch_file in ../patches/*.patch ../patches/*.py; do
+              [ -e "$patch_file" ] || continue
+              PATCH_NAME=$(basename "$patch_file")
+              PATCH_DESC=$(grep -m1 -E '^(#\s*)?Subject:' "$patch_file" | sed -E 's/^(#\s*)?Subject:\s*(\[PATCH[^]]*\]\s*)?//')
+              if [ -z "$PATCH_DESC" ]; then
+                PATCH_DESC="$PATCH_NAME"
+              fi
+
+              echo "=========================================="
+              echo "Checking patch: $PATCH_NAME"
+              if [[ "$patch_file" == *.patch ]]; then
+                if git apply --check --ignore-whitespace "$patch_file" 2>/dev/null; then
+                  git apply --ignore-whitespace --verbose "$patch_file"
+                  echo "- \`${PATCH_NAME}\` — ${PATCH_DESC}" >> "$APPLIED_LOG"
+                  echo "STATUS: APPLIED ($PATCH_NAME)"
+                else
+                  echo "- \`${PATCH_NAME}\` — ${PATCH_DESC} *(skipped: conflict / already in upstream)*" >> "$SKIPPED_LOG"
+                  echo "STATUS: SKIPPED ($PATCH_NAME)"
+                fi
+              elif [[ "$patch_file" == *.py ]]; then
+                OUT=$(python3 "$patch_file")
+                echo "$OUT"
+                if echo "$OUT" | grep -q "applied"; then
+                  echo "- \`${PATCH_NAME}\` — ${PATCH_DESC}" >> "$APPLIED_LOG"
+                else
+                  echo "- \`${PATCH_NAME}\` — ${PATCH_DESC} *(${OUT})*" >> "$SKIPPED_LOG"
+                fi
+              fi
+            done
+          fi
+
+          if [ ! -s "$APPLIED_LOG" ]; then
+            echo "- *Tidak ada patch yang diterapkan*" >> "$APPLIED_LOG"
+          fi
+
+      - name: Kumpulkan Build Info (Mesa, Vulkan, NDK, Host)
+        run: |
+          cd ${{ env.MESA_DIR }}
+          MESA_VER=$(cat VERSION | tr -d '[:space:]')
+          CLEAN_VER=$(echo "$MESA_VER" | sed -E 's/-.*//')
+
+          # turnip-v<versi lengkap>[-<tag source version>]-<commit 7 karakter>
+          # Mengikuti VERSION Mesa: 27.0.0-devel -> turnip-v27.0.0-devel-25b1b40,
+          # sedangkan 26.1.2 (tanpa tag) -> turnip-v26.1.2-25b1b40.
+          VER_TAG=""
+          case "$MESA_VER" in *-*) VER_TAG="-${MESA_VER#*-}" ;; esac
+          RELEASE_TITLE="turnip-v${CLEAN_VER}${VER_TAG}-$(git rev-parse --short=7 HEAD | tr -d '\r\n')"
+
+          COMMIT_HASH=$(git rev-parse --short=12 HEAD | tr -d '\r\n')
+          COMMIT_DATE=$(git show -s --format=%cs HEAD | tr -d '\r\n')
+          BUILD_DATE=$(date -u +%Y-%m-%d)
+          HOST_OS=$(lsb_release -ds 2>/dev/null | head -n1 | tr -d '\r\n"')
+          GLIBC_VER=$(ldd --version 2>&1 | grep -m1 -oE '[0-9]+\.[0-9]+' | head -n1 | tr -d '\r\n')
+
+          VK_MAJOR="1"
+          VK_MINOR="4"
+          VK_PATCH=$(grep -oE '#define VK_HEADER_VERSION [0-9]+' include/vulkan/vulkan_core.h | awk '{print $3}' | head -n1 | tr -d '\r\n')
+          if [ -n "$VK_PATCH" ]; then
+            VULKAN_VER="${VK_MAJOR}.${VK_MINOR}.${VK_PATCH}"
+          else
+            VULKAN_VER="1.4"
+          fi
+
+          {
+            echo "MESA_VER=$MESA_VER"
+            echo "CLEAN_VER=$CLEAN_VER"
+            echo "RELEASE_TITLE=$RELEASE_TITLE"
+            echo "COMMIT_HASH=$COMMIT_HASH"
+            echo "COMMIT_DATE=$COMMIT_DATE"
+            echo "BUILD_DATE=$BUILD_DATE"
+            echo "HOST_OS=$HOST_OS"
+            echo "GLIBC_VER=$GLIBC_VER"
+            echo "VULKAN_VER=$VULKAN_VER"
+          } >> "$GITHUB_ENV"
+
+          # Simpan untuk job release.
+          mkdir -p ../info
+          {
+            echo "MESA_VER=$MESA_VER"
+            echo "CLEAN_VER=$CLEAN_VER"
+            echo "RELEASE_TITLE=$RELEASE_TITLE"
+            echo "MESA_COMMIT=${{ env.MESA_COMMIT }}"
+            echo "COMMIT_HASH=$COMMIT_HASH"
+            echo "COMMIT_DATE=$COMMIT_DATE"
+            echo "BUILD_DATE=$BUILD_DATE"
+            echo "VULKAN_VER=$VULKAN_VER"
+            echo "NDK_VERSION=${{ env.NDK_VERSION }}"
+            echo "ANDROID_API=${{ env.ANDROID_API }}"
+          } > ../info/android.env
+          cp ../applied_patches.txt ../info/android-applied.txt
+          cp ../skipped_patches.txt ../info/android-skipped.txt
+
+      - name: Buat Cross-File Meson Android ARM64 (API ${{ env.ANDROID_API }})
+        run: |
+          cat <<EOF > android-aarch64.txt
+          [binaries]
+          ar = '$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar'
+          c = ['ccache', '$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${{ env.ANDROID_API }}-clang']
+          cpp = ['ccache', '$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${{ env.ANDROID_API }}-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+          c_ld = 'lld'
+          cpp_ld = 'lld'
+          strip = '$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+
+      - name: Konfigurasi & Compile Mesa Turnip (Adreno 710 Perf)
+        run: |
+          cd ${{ env.MESA_DIR }}
+          meson setup build-android \
+            --cross-file ../android-aarch64.txt \
+            --prefix "$PWD/install-android" \
+            -Dbuildtype=release \
+            -Dstrip=true \
+            -Db_ndebug=true \
+            -Db_lto=false \
+            -Dc_args="-O3 -march=armv8.2-a+crypto+fp16+dotprod -mtune=cortex-a78 -fno-plt -ffast-math -fomit-frame-pointer -fno-semantic-interposition" \
+            -Dcpp_args="-O3 -march=armv8.2-a+crypto+fp16+dotprod -mtune=cortex-a78 -fno-plt -ffast-math -fomit-frame-pointer -fno-semantic-interposition" \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=${{ env.ANDROID_API }} \
+            -Dandroid-stub=true \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dllvm=disabled
+
+          ninja -C build-android install
+
+      - name: Kemas driver ke format ZIP (Adreno Tools)
+        run: |
+          RELEASE_TITLE="${{ env.RELEASE_TITLE }}"
+          ZIP_FILENAME="${RELEASE_TITLE}.zip"
+          SO_PATH="${{ env.MESA_DIR }}/install-android/lib/libvulkan_freedreno.so"
+
+          # 1. Paket ZIP (Format Adreno Tools untuk Eden / Winlator Mod)
+          mkdir -p out_zip
+          cp "$SO_PATH" out_zip/libvulkan_freedreno.so
+          cat <<EOF > out_zip/meta.json
+          {
+            "schemaVersion": 1,
+            "name": "${RELEASE_TITLE}",
+            "description": "Turnip v${{ env.CLEAN_VER }} (${{ env.COMMIT_HASH }}) | Vulkan ${{ env.VULKAN_VER }} | NDK ${{ env.NDK_VERSION }}",
+            "author": "${{ github.actor }}",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "Vulkan ${{ env.VULKAN_VER }}",
+            "minApi": 30,
+            "libraryName": "libvulkan_freedreno.so"
+          }
+          EOF
+          (cd out_zip && zip -r "../${ZIP_FILENAME}" libvulkan_freedreno.so meta.json)
+
+          {
+            echo "ZIP_FILENAME=${ZIP_FILENAME}"
+          } >> "$GITHUB_ENV"
+
+      - name: Upload Artifact (Android)
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnip-android
+          path: |
+            ${{ env.ZIP_FILENAME }}
+            info/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # glibc (Linux) -> paket TZST untuk Winlator.
+  # Build native di runner arm64 (bukan cross-compile NDK): Winlator menjalankan
+  # driver di dalam rootfs glibc, jadi .so dari build Android (bionic) tidak bisa dipakai.
+  # ---------------------------------------------------------------------------
+  glibc:
+    needs: prepare
+    if: ${{ github.event.inputs.build_tzst != 'false' }}
+    # Bisa diganti lewat repository variable GLIBC_RUNNER bila perlu.
+    runs-on: ${{ vars.GLIBC_RUNNER || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 120
+    env:
+      MESA_COMMIT: ${{ needs.prepare.outputs.mesa_commit }}
+      # Path ICD di rootfs Winlator. Untuk fork Winlator lain (package name berbeda),
+      # set repository variable GLIBC_ICD_LIBRARY_PATH.
+      GLIBC_ICD_LIBRARY_PATH: ${{ vars.GLIBC_ICD_LIBRARY_PATH || '/data/data/com.winlator/files/rootfs/lib/libvulkan_freedreno.so' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependensi build (native arm64)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential flex bison glslang-tools ninja-build ccache pkg-config python3-pip \
+            zstd binutils patch git libdrm-dev zlib1g-dev libexpat1-dev \
+            libx11-dev libx11-xcb-dev libxext-dev libxfixes-dev libxrandr-dev libxxf86vm-dev libxshmfence-dev \
+            libxcb1-dev libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev libxcb-xfixes0-dev \
+            libxcb-randr0-dev libxcb-shm0-dev
+          sudo python3 -m pip install --quiet --break-system-packages meson mako packaging pyyaml
+          uname -m
+          meson --version
+
+      - name: Ambil source Mesa (commit terkunci)
+        run: |
+          git init -q "$MESA_DIR"
+          git -C "$MESA_DIR" remote add origin "$MESA_REPO"
+          git -C "$MESA_DIR" fetch -q --depth=1 origin "$MESA_COMMIT"
+          git -C "$MESA_DIR" -c advice.detachedHead=false checkout -q FETCH_HEAD
+          git -C "$MESA_DIR" config user.email "builder@github.com"
+          git -C "$MESA_DIR" config user.name "Turnip Builder"
+
+      - name: Terapkan patch (patches/ + patches/glibc/)
+        run: |
+          set -euo pipefail
+          : > applied_patches.txt
+          : > skipped_patches.txt
+          : > applied_glibc.txt
+          : > skipped_glibc.txt
+          # Patch umum yang sama dengan build Android.
+          bash scripts/apply-patches.sh "$MESA_DIR" patches applied_patches.txt skipped_patches.txt
+          # Patch khusus Winlator. WSI Winlator wajib berhasil: tanpa itu driver
+          # tidak bisa presentasi lewat X11/DRI3 di Winlator.
+          REQUIRE="01-winlator-wsi.py" \
+            bash scripts/apply-patches.sh "$MESA_DIR" patches/glibc applied_glibc.txt skipped_glibc.txt
+
+      - name: Kumpulkan Build Info
+        run: |
+          set -euo pipefail
+          mkdir -p info
+          bash scripts/build-info.sh "$MESA_DIR" | tee info/glibc.env >> "$GITHUB_ENV"
+          cp applied_patches.txt info/glibc-applied-common.txt
+          cp skipped_patches.txt info/glibc-skipped-common.txt
+          cp applied_glibc.txt info/glibc-applied.txt
+          cp skipped_glibc.txt info/glibc-skipped.txt
+
+      - name: Konfigurasi & Compile Mesa Turnip (glibc, X11)
+        run: |
+          cd "$MESA_DIR"
+          # kgsl,msm: msm menarik libdrm, tanpanya wsi_common_drm.c tidak ikut
+          # terkompilasi dan jalur gambar DRM milik WSI Winlator tidak terdefinisi.
+          # libstdc++ ditaut statis agar tidak bergantung versi libstdc++ rootfs.
+          meson setup build-glibc \
+            --prefix "$PWD/install" \
+            --libdir lib \
+            -Dbuildtype=release \
+            -Db_lto=false \
+            -Dstrip=true \
+            -Dplatforms=x11 \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl,msm \
+            -Dvulkan-beta=true \
+            -Dshader-cache=enabled \
+            -Dxmlconfig=disabled \
+            -Dopengl=false \
+            -Degl=disabled \
+            -Dgbm=disabled \
+            -Dglx=disabled \
+            -Dllvm=disabled \
+            -Dzstd=disabled \
+            -Dcpp_link_args=-static-libstdc++ \
+            -Dvideo-codecs=
+
+          ninja -C build-glibc install
+          test -f install/lib/libvulkan_freedreno.so
+
+      - name: Kemas driver ke format TZST (Winlator)
+        run: |
+          set -euo pipefail
+          TZST_FILENAME="${{ env.RELEASE_TITLE }}.tzst"
+          bash scripts/package-tzst.sh \
+            "$MESA_DIR/install/lib/libvulkan_freedreno.so" \
+            "$TZST_FILENAME" \
+            info/glibc-package.env
+          cat info/glibc-package.env >> info/glibc.env
+          echo "TZST_FILENAME=${TZST_FILENAME}" >> "$GITHUB_ENV"
+
+      - name: Upload Artifact (glibc)
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnip-glibc
+          path: |
+            ${{ env.TZST_FILENAME }}
+            info/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Rilis: hanya jalan jika android sukses dan glibc sukses (atau memang dilewati).
+  # ---------------------------------------------------------------------------
+  release:
+    needs: [prepare, android, glibc]
+    if: ${{ always() && needs.android.result == 'success' && (needs.glibc.result == 'success' || needs.glibc.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download hasil build
+        uses: actions/download-artifact@v4
+        with:
+          pattern: turnip-*
+          merge-multiple: true
+
+      - name: Susun Release Notes
+        run: |
+          set -euo pipefail
+          ls -l ./*.zip ./*.tzst info/ 2>/dev/null || true
+          # RELEASE_TITLE dipakai step rilis di bawah.
+          cat info/android.env >> "$GITHUB_ENV"
+          HAS_TZST=false
+          [ -f info/glibc.env ] && HAS_TZST=true
+          get() { grep -m1 "^$1=" info/android.env | cut -d= -f2-; }
+          getg() { grep -m1 "^$1=" info/glibc.env | cut -d= -f2-; }
+
+          RELEASE_TITLE=$(get RELEASE_TITLE)
+          {
+            echo "Synced with the latest Mesa \`${{ github.event.inputs.mesa_ref || 'main' }}\` branch"
+            echo ""
+            echo "### Build Info"
+            echo "| Component | Detail |"
+            echo "| :--- | :--- |"
+            echo "| **Driver** | \`${RELEASE_TITLE}\` |"
+            echo "| **Source Version** | \`$(get MESA_VER)\` |"
+            echo "| **Commit** | [\`$(get COMMIT_HASH)\`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/$(get MESA_COMMIT)) ($(get COMMIT_DATE)) |"
+            echo "| **Vulkan** | \`$(get VULKAN_VER)\` |"
+            echo "| **Android NDK** | \`$(get NDK_VERSION)\`, \`compiler=android$(get ANDROID_API)\` |"
+            if [ "$HAS_TZST" = "true" ]; then
+              echo "| **glibc build host** | $(getg GLIBC_BUILD_HOST) |"
+              echo "| **glibc build requires** | glibc $(getg GLIBC_REQUIRED) or newer in the rootfs |"
+              echo "| **Winlator ICD path** | \`$(getg GLIBC_ICD_LIBRARY_PATH)\` |"
+            fi
+            echo "| **Build date** | $(get BUILD_DATE) |"
+            echo ""
+            echo "### Packages"
+            echo "- \`${RELEASE_TITLE}.zip\` — Adreno Tools (Eden / Winlator Mod), Android build"
+            if [ "$HAS_TZST" = "true" ]; then
+              echo "- \`${RELEASE_TITLE}.tzst\` — Winlator (glibc build + Winlator WSI)"
+            fi
+            echo ""
+            echo "### Applied Patches"
+            cat info/android-applied.txt
+            if [ -s info/android-skipped.txt ]; then
+              echo ""
+              echo "### Skipped Patches (Conflict / Already Upstream)"
+              cat info/android-skipped.txt
+            fi
+            if [ "$HAS_TZST" = "true" ]; then
+              echo ""
+              echo "### Winlator (glibc) extra patches"
+              if [ -s info/glibc-applied.txt ]; then cat info/glibc-applied.txt; else echo "- None"; fi
+              if [ -s info/glibc-skipped.txt ]; then
+                echo ""
+                echo "Skipped:"
+                cat info/glibc-skipped.txt
+              fi
+            fi
+          } > release_notes.md
+
+          cat release_notes.md
+          cat release_notes.md >> "$GITHUB_STEP_SUMMARY"
+
+          # Hanya paket yang masuk rilis.
+          mkdir -p release
+          cp ./*.zip release/
+          cp ./*.tzst release/ 2>/dev/null || true
+          ls -l release/
+
+      - name: Buat GitHub Release otomatis
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ env.RELEASE_TITLE }}
+          name: "${{ env.RELEASE_TITLE }}"
+          draft: false
+          prerelease: false
+          make_latest: "true"
+          fail_on_unmatched_files: true
+          files: release/*
+          body_path: ./release_notes.md
